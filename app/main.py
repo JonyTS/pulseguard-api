@@ -1,9 +1,36 @@
-from fastapi import FastAPI,HTTPException
+from fastapi import FastAPI,HTTPException,Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import psycopg
+from app.security import hash_password,verify_password,create_access_token
 from pydantic import BaseModel
 from app.db import get_db_connection
 app = FastAPI(title="PulseGuard API")
+from app.security import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    decode_access_token,
+)
+security_scheme = HTTPBearer()
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+):
+    payload = decode_access_token(credentials.credentials)
+    if payload is None:
+        raise HTTPException(status_code=401, detail="Token inválido o expirado")
+    return payload
+
+@app.get("/me")
+def read_me(current_user: dict = Depends(get_current_user)):
+    return {"user_id": current_user["sub"], "email": current_user["email"]}
+
+  
 class UserCreate(BaseModel):
+    email: str
+    password: str
+
+class UserLogin(BaseModel):
     email: str
     password: str
 
@@ -31,12 +58,13 @@ def db_check():
 
 @app.post("/users", status_code=201)
 def create_user(user: UserCreate):
+    hashed_pw = hash_password(user.password)
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO users (email, password_hash) VALUES (%s, %s) RETURNING id, email;",
-                    (user.email, user.password),
+                    (user.email, hashed_pw),
                 )
                 new_user = cur.fetchone()
     except psycopg.errors.UniqueViolation:
@@ -86,3 +114,19 @@ def list_services():
             "is_active": row[4],
         })
     return services
+
+@app.post("/login")
+def login(credentials: UserLogin):
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, password_hash FROM users WHERE email = %s;",
+                (credentials.email,),
+            )
+            row = cur.fetchone()
+
+    if not row or not verify_password(credentials.password, row[2]):
+        raise HTTPException(status_code=401, detail="Credenciales inválidas")
+
+    token = create_access_token({"sub": str(row[0]), "email": row[1]})
+    return {"access_token": token, "token_type": "bearer"}
