@@ -35,7 +35,6 @@ class UserLogin(BaseModel):
     password: str
 
 class ServiceCreate(BaseModel):
-    user_id: int
     name: str
     url: str
     check_interval_seconds: int= 60  # Intervalo de verificación en segundos
@@ -72,7 +71,11 @@ def create_user(user: UserCreate):
     return {"id": new_user[0], "email": new_user[1]}
 
 @app.post("/services", status_code=201)
-def create_service(service: ServiceCreate):
+def create_service(
+    service: ServiceCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = int(current_user["sub"])
     try:
         with get_db_connection() as conn:
             with conn.cursor() as cur:
@@ -82,7 +85,7 @@ def create_service(service: ServiceCreate):
                     VALUES (%s, %s, %s, %s)
                     RETURNING id, name, url, check_interval_seconds;
                     """,
-                    (service.user_id, service.name, service.url, service.check_interval_seconds),
+                    (user_id, service.name, service.url, service.check_interval_seconds),
                 )
                 new_service = cur.fetchone()
     except psycopg.errors.ForeignKeyViolation:
@@ -97,11 +100,13 @@ def create_service(service: ServiceCreate):
     }
 
 @app.get("/services")
-def list_services():
+def list_services(current_user: dict = Depends(get_current_user)):
+    user_id = int(current_user["sub"])
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, name, url, check_interval_seconds, is_active FROM monitored_services;"
+                "SELECT id, name, url, check_interval_seconds, is_active FROM monitored_services WHERE user_id = %s;",
+                (user_id,),
             )
             rows = cur.fetchall()
     services = []
@@ -130,3 +135,22 @@ def login(credentials: UserLogin):
 
     token = create_access_token({"sub": str(row[0]), "email": row[1]})
     return {"access_token": token, "token_type": "bearer"}
+
+@app.delete("/services/{service_id}")
+def delete_service(
+    service_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = int(current_user["sub"])
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM monitored_services WHERE id = %s AND user_id = %s RETURNING id;",
+                (service_id, user_id),
+            )
+            deleted = cur.fetchone()
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Servicio no encontrado")
+
+    return {"detail": "Servicio eliminado", "id": deleted[0]}
